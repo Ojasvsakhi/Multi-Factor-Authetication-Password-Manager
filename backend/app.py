@@ -12,7 +12,8 @@ from retry import retry
 import logging
 from datetime import timedelta
 from database import db,init_db,User,Password
-# Load environment variables
+# Load environment variable
+
 load_dotenv()
 
 app = Flask(__name__)
