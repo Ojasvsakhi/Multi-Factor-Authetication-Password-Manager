@@ -5,34 +5,63 @@ from dotenv import load_dotenv
 import bcrypt
 import uuid
 import logging
+from cryptography.fernet import Fernet
+import base64
+import hashlib
+
 # Load environment variables
 load_dotenv()
 
 db = SQLAlchemy()
+
+# Helper functions for encryption
+def derive_key(master_key: str) -> bytes:
+    """Derive a 32-byte key from the master key"""
+    return base64.urlsafe_b64encode(hashlib.sha256(master_key.encode()).digest())
+
+def encrypt_password(plain_text: str, master_key: str) -> str:
+    key = derive_key(master_key)
+    f = Fernet(key)
+    return f.encrypt(plain_text.encode()).decode()
+
+def decrypt_password(encrypted_text: str, master_key: str) -> str:
+    key = derive_key(master_key)
+    f = Fernet(key)
+    return f.decrypt(encrypted_text.encode()).decode()
+
 
 class Password(db.Model):
     __tablename__ = 'passwords'
     
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
-    service = db.Column(db.String(255), nullable=False)  # Changed from website
+    service = db.Column(db.String(255), nullable=False)
     username = db.Column(db.String(255), nullable=False)
     password = db.Column(db.Text, nullable=False)  # Stored encrypted
-    category = db.Column(db.String(50), nullable=False)  # Added category
+    category = db.Column(db.String(50), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
-    def to_dict(self):
+    def to_dict(self, master_key=None):
         """Convert password object to dictionary"""
+        decrypted_password = self.password
+        if master_key:
+            try:
+                decrypted_password = decrypt_password(self.password, master_key)
+            except Exception as e:
+                logging.error(f"Error decrypting password {self.id}: {str(e)}")
+                decrypted_password = None
         return {
             'id': self.id,
             'service': self.service,
             'username': self.username,
-            'password': self.password,
+            'password': decrypted_password,
             'category': self.category,
             'created_at': self.created_at.isoformat(),
             'updated_at': self.updated_at.isoformat()
         }
+
+
 class User(db.Model):
     __tablename__ = 'users'
     
@@ -41,8 +70,8 @@ class User(db.Model):
     email = db.Column(db.String(120), unique=True, nullable=False)
     username = db.Column(db.String(80), unique=True)
     master_key_hash = db.Column(db.String(128))
-    matrix_pattern = db.Column(db.String(36))  # Store 6x6 binary matrix
-    image_index = db.Column(db.Integer)  # Add image index field
+    matrix_pattern = db.Column(db.String(36))
+    image_index = db.Column(db.Integer)
     puzzle_completed = db.Column(db.Boolean, default=False)
     otp_verified = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -73,17 +102,14 @@ class User(db.Model):
             logging.error(f"Master key verification error for {self.username}: {str(e)}")
             return False
 
+    # Matrix and puzzle methods remain unchanged
     def set_matrix_pattern(self, matrix: list) -> bool:
-        """Store the matrix pattern"""
         try:
             if not matrix or len(matrix) != 6 or any(len(row) != 6 for row in matrix):
                 logging.error("Invalid matrix format")
                 return False
-                
-            # Add debug logging
             matrix_str = ''.join([''.join(map(str, row)) for row in matrix])
             logging.info(f"Setting matrix pattern: {matrix_str}")
-            
             self.matrix_pattern = matrix_str
             return True
         except Exception as e:
@@ -91,30 +117,23 @@ class User(db.Model):
             return False
 
     def verify_matrix_pattern(self, matrix: list) -> bool:
-        """Verify the submitted matrix pattern"""
         try:
             if not self.matrix_pattern:
                 logging.error(f"No matrix pattern found for user: {self.username}")
                 return False
-            
-            # Add debug logging
             submitted = ''.join([''.join(map(str, row)) for row in matrix])
             stored = self.matrix_pattern
-            logging.info(f"Stored pattern: {stored}")
-            logging.info(f"Submitted pattern: {submitted}")
-            logging.info(f"Match result: {submitted == stored}")
-            
+            logging.info(f"Stored pattern: {stored}, Submitted pattern: {submitted}")
             return submitted == stored
         except Exception as e:
             logging.error(f"Matrix verification error for {self.username}: {str(e)}")
             return False
 
     def complete_puzzle(self):
-        """Mark puzzle as completed"""
         self.puzzle_completed = True
         db.session.commit()
+
     def set_image_index(self, index: int) -> bool:
-        """Store the image index"""
         try:
             if not isinstance(index, int) or index < 0 or index > 5:
                 logging.error("Invalid image index")
@@ -126,37 +145,36 @@ class User(db.Model):
             return False
 
     def get_image_index(self) -> int:
-        """Get the stored image index"""
         return self.image_index
+
+    # User retrieval helpers
     @staticmethod
     def get_by_email(email: str) -> 'User':
-        """Get user by email"""
         return User.query.filter_by(email=email).first()
+
     @staticmethod
     def get_by_username(username: str) -> 'User':
-        """Get user by username"""
         return User.query.filter_by(username=username).first()
+
     @staticmethod
     def create_user(email: str) -> 'User':
-        """Create new user"""
         user = User(email=email)
         db.session.add(user)
         db.session.commit()
         return user
-    def get_passwords(self):
-        """Get all passwords for the user"""
-        return [password.to_dict() for password in self.passwords]
 
-    def add_password(self, service: str, username: str, password: str, category: str) -> Password:
-        """Add a new password for the user"""
+    # Password methods with encryption
+    def get_passwords(self, master_key=None):
+        return [p.to_dict(master_key) for p in self.passwords]
+
+    def add_password(self, service: str, username: str, password: str, category: str, master_key: str) -> Password:
         try:
-            # Here you should encrypt the password before storing
-            # Using self.master_key_hash for encryption
+            encrypted = encrypt_password(password, master_key)
             new_password = Password(
                 user_id=self.id,
                 service=service,
                 username=username,
-                password=password,  # Should be encrypted
+                password=encrypted,
                 category=category
             )
             db.session.add(new_password)
@@ -167,19 +185,15 @@ class User(db.Model):
             logging.error(f"Error adding password: {str(e)}")
             raise
 
-    def get_password_by_service(self, service: str):
-        """Get passwords filtered by service name"""
-        return [p.to_dict() for p in self.passwords if p.service.lower() == service.lower()]
+    def get_password_by_service(self, service: str, master_key=None):
+        return [p.to_dict(master_key) for p in self.passwords if p.service.lower() == service.lower()]
 
-    def search_passwords(self, query: str):
-        """Search passwords by service or username"""
+    def search_passwords(self, query: str, master_key=None):
         query = query.lower()
-        return [p.to_dict() for p in self.passwords 
-                if query in p.service.lower() or 
-                   query in p.username.lower()]
+        return [p.to_dict(master_key) for p in self.passwords 
+                if query in p.service.lower() or query in p.username.lower()]
 
     def delete_password(self, password_id: int) -> bool:
-        """Delete a password by ID"""
         try:
             password = Password.query.filter_by(id=password_id, user_id=self.id).first()
             if password:
@@ -191,8 +205,9 @@ class User(db.Model):
             db.session.rollback()
             logging.error(f"Error deleting password: {str(e)}")
             return False
+
+
 def init_db(app):
-    # Database configuration
     database_url = os.getenv('DATABASE_URL')
     if database_url and database_url.startswith('postgres://'):
         database_url = database_url.replace('postgres://', 'postgresql://', 1)
@@ -202,10 +217,8 @@ def init_db(app):
     
     db.init_app(app)
     
-    # Create tables with all columns
     with app.app_context():
         try:
-            # Create new tables
             db.create_all()
             logging.info("Database tables created successfully")
         except Exception as e:
